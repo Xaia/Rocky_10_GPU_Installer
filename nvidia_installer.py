@@ -112,14 +112,21 @@ def run_checked(cmd, gui_log):
     rc = run_shell_stream(cmd, gui_log)
     if rc != 0:
         raise RuntimeError(f"Command failed: {cmd}")
-
-def arch_uname_i(gui_log) -> str:
+        
+def arch_dir_for_nvidia(gui_log) -> str:
+    """Return NVIDIA repo subdir for this machine."""
     try:
-        out = subprocess.check_output(["bash", "-lc", "uname -i"], text=True).strip()
-        return out or "x86_64"
+        m = subprocess.check_output(["bash", "-lc", "uname -m"], text=True).strip()
     except Exception as e:
-        gui_log(f"[WARN] uname -i failed: {e}\nUsing x86_64\n")
+        gui_log(f"[WARN] uname -m failed: {e}\nAssuming x86_64\n")
+        m = "x86_64"
+    if m == "x86_64":
         return "x86_64"
+    if m in ("aarch64", "arm64"):
+        return "sbsa"   # NVIDIA uses 'sbsa' for ARM64
+    gui_log(f"[WARN] Unrecognized arch '{m}', using x86_64 repo.\n")
+    return "x86_64"
+
 
 def ensure_root_or_pkexec(gui_log):
     if is_root():
@@ -177,8 +184,16 @@ def step_preinstall(gui_log):
     gui_log("=== Preinstall (repo, headers, blacklist nouveau, dracut) ===\n")
     run_checked("dnf -y update", gui_log)
     run_checked("dnf -y install epel-release dnf-plugins-core kernel-devel-matched kernel-headers gcc dkms", gui_log)
-    arch = arch_uname_i(gui_log)
-    run_shell_stream(f"dnf -y config-manager --add-repo '{REPO_URL_FMT.format(arch=arch)}' || true", gui_log)
+    # OLD:
+    # arch = arch_uname_i(gui_log)
+    # run_shell_stream(f"dnf -y config-manager --add-repo '{REPO_URL_FMT.format(arch=arch)}' || true", gui_log)
+    
+    # NEW:
+    archdir = arch_dir_for_nvidia(gui_log)
+    run_shell_stream(
+        f"dnf -y config-manager --add-repo '{REPO_URL_FMT.format(arch=archdir)}' || true",
+        gui_log
+    )
     run_checked("dnf clean expire-cache", gui_log)
     run_checked(f"grubby --args='{KERNEL_ARGS}' --update-kernel=ALL", gui_log)
 
