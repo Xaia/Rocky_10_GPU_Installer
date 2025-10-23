@@ -40,6 +40,10 @@ This script spins up an isolated virtual environment, installs PyInstaller, and 
 ./build_rpm.sh
 ```
 
+Ensure `python3`, `python3-pip`, `python3-tkinter`, and `rpm-build` are installed (`sudo dnf install python3 python3-pip python3-tkinter rpm-build`).
+Install the package: `sudo dnf install ./rpmbuild/RPMS/x86_64/rocky10-nvidia-installer-1.0.0-1.el10.x86_64.rpm`.
+Launch from the application menu (desktop entry installed) or run `sudo rocky10-nvidia-installer` from a terminal.
+
 The resulting package is written to `rpmbuild/RPMS/x86_64/rocky10-nvidia-installer-<version>-1.el10.x86_64.rpm`. Install it with `sudo dnf install ./rpmbuild/RPMS/x86_64/rocky10-nvidia-installer-<version>-1.el10.x86_64.rpm`.
 
 The RPM drops a launcher binary in `/usr/bin/rocky10-nvidia-installer` and a desktop entry in `/usr/share/applications/` so that the tool appears in graphical menus.
