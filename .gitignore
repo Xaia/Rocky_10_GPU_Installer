@@ -1,0 +1,16 @@
+# Python virtual environments
+.venv/
+.venv-build/
+
+# PyInstaller build artifacts
+build/
+dist/
+
+*.py[cod]
+__pycache__/
+
+# RPM build output
+rpmbuild/
+
+# PyInstaller spec auto-generated
+rocky10-nvidia-installer.spec
