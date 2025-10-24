@@ -10,6 +10,16 @@
 				"./build.sh && ./build_rpm.sh"
 			],
 			"group": "build"
+		},
+		{
+			"label": "Build RPM Package",
+			"type": "shell",
+			"command": "bash",
+			"args": [
+				"-c",
+				"./build.sh && ./build_rpm.sh"
+			],
+			"group": "build"
 		}
 	]
 }

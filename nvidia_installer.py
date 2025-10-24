@@ -31,6 +31,59 @@ MOK_DER = "/var/lib/dkms/mok.der"
 HAS_DISPLAY = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 # ------------------------------
+# Password Dialog for MOK enrollment
+# ------------------------------
+class PasswordDialog(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Set MOK Password")
+        self.geometry("400x200")
+        self.resizable(False, False)
+        self.result = None
+        self.transient(parent)
+        self.grab_set()
+        self._create_widgets()
+        self.wait_visibility()
+        self.focus_force()
+
+    def _create_widgets(self):
+        ttk.Label(self, text="Enter a one-time password for MOK enrollment.\n"
+                             "You will need this at the blue MokManager screen after reboot.").pack(pady=10)
+        
+        ttk.Label(self, text="Password:").pack(anchor="w", padx=20)
+        self.pw_entry = ttk.Entry(self, show="*")
+        self.pw_entry.pack(fill="x", padx=20, pady=(0,10))
+        self.pw_entry.focus()
+        
+        ttk.Label(self, text="Repeat Password:").pack(anchor="w", padx=20)
+        self.pw_repeat = ttk.Entry(self, show="*")
+        self.pw_repeat.pack(fill="x", padx=20, pady=(0,20))
+        
+        btn_frame = ttk.Frame(self)
+        btn_frame.pack(fill="x", padx=20, pady=(0,10))
+        ttk.Button(btn_frame, text="OK", command=self._on_ok).pack(side="right", padx=(10,0))
+        ttk.Button(btn_frame, text="Cancel", command=self._on_cancel).pack(side="right")
+
+    def _on_ok(self):
+        pw = self.pw_entry.get()
+        pw2 = self.pw_repeat.get()
+        if not pw:
+            messagebox.showerror("Error", "Password cannot be empty.")
+            return
+        if pw != pw2:
+            messagebox.showerror("Error", "Passwords do not match.")
+            return
+        if len(pw) < 4:
+            messagebox.showerror("Error", "Password must be at least 4 characters.")
+            return
+        self.result = pw
+        self.destroy()
+
+    def _on_cancel(self):
+        self.result = None
+        self.destroy()
+
+# ------------------------------
 # Simple UI helpers
 # ------------------------------
 def show_info(t, m):
@@ -479,17 +532,33 @@ class App(tk.Tk):
         if mok_enrolled(log):
             show_info("MOK", "Your DKMS MOK is already enrolled. You can continue.")
             return
-        log("Starting interactive MOK import… You will be asked to create a one-time password in the terminal.\n")
-        rc = run_stream(f"mokutil --import {MOK_PUB}", log)
-        if rc == 0:
-            show_info(
-                "Reboot to enroll",
-                "MOK import request created.\n\n"
-                "→ Reboot now\n"
-                "→ At the blue MokManager screen: Enroll MOK → Continue → Yes → type the password → Reboot\n"
-            )
-        else:
-            show_err("MOK import failed", "Check the log for errors. Ensure mokutil is present and Secure Boot is ON.")
+        
+        # Show password dialog
+        pwd_dialog = PasswordDialog(self)
+        self.wait_window(pwd_dialog)
+        password = pwd_dialog.result
+        if password is None:
+            log("[CANCELLED] MOK enrollment cancelled.\n")
+            return
+        
+        log("Starting MOK import with provided password…\n")
+        # Write password to temp file
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
+            f.write(password + '\n')
+            pw_file = f.name
+        try:
+            rc = run_stream(f"mokutil --import {MOK_PUB} --password-file {pw_file}", log)
+            if rc == 0:
+                show_info(
+                    "Reboot to enroll",
+                    "MOK import request created.\n\n"
+                    "→ Reboot now\n"
+                    "→ At the blue MokManager screen: Enroll MOK → Continue → Yes → type the password → Reboot\n"
+                )
+            else:
+                show_err("MOK import failed", "Check the log for errors. Ensure mokutil is present and Secure Boot is ON.")
+        finally:
+            os.unlink(pw_file)
 
     def _save_log(self):
         p = filedialog.asksaveasfilename(
