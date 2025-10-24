@@ -50,3 +50,5 @@ The RPM drops a launcher binary in `/usr/bin/rocky10-nvidia-installer` and a des
 
 sudo mkdir -p /root/mok
 sudo openssl req -new -x509 -newkey rsa:2048 -keyout /root/mok/MOK.priv -outform DER -out /root/mok/MOK.der -nodes -days 36500 -subj "/CN=Rocky NVIDIA MOK/"
+
+sudo mokutil --import /root/mok/MOK.der
