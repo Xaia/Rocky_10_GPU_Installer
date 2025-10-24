@@ -1,0 +1,15 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Build RPM Package",
+			"type": "shell",
+			"command": "bash",
+			"args": [
+				"-c",
+				"./build.sh && ./build_rpm.sh"
+			],
+			"group": "build"
+		}
+	]
+}
