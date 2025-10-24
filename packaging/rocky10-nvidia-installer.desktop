@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=Rocky 10 NVIDIA Installer
-Comment=Install and manage NVIDIA drivers on Rocky Linux 10
-Exec=/usr/bin/rocky10-nvidia-installer
-Icon=utilities-system-monitor
-Terminal=false
-Type=Application
-Categories=System;Settings;
-Keywords=NVIDIA;GPU;Driver;MOK;
