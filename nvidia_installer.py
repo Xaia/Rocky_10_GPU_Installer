@@ -4,6 +4,7 @@
 # - Forces MOK enrollment first if Secure Boot is ON (interactive, reliable)
 # - Uses NVIDIA Open Kernel Modules by default (new GPUs like RTX 5090 require them)
 # - Fixes CUDA/NVIDIA repo arch mapping (x86_64→x86_64, aarch64→sbsa)
+# - FIX: mokutil expects DER, not PEM — we import MOK_DER now
 # - GUI with pkexec; CLI fallback if no display
 
 import os
@@ -12,8 +13,6 @@ import threading
 import queue
 import shutil
 import subprocess
-import tempfile
-from getpass import getpass
 from typing import Optional
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -24,68 +23,16 @@ NVIDIA_PROP_PKGS = "'cuda-drivers*' 'nvidia-driver*' 'akmod-nvidia*' 'kmod-nvidi
 BLACKLIST_FILE = "/etc/modprobe.d/blacklist-nouveau.conf"
 KERNEL_ARGS = "rd.driver.blacklist=nouveau nouveau.modeset=0 nvidia_drm.modeset=1"
 
-MOK_PUB = "/var/lib/dkms/mok.pub"
-MOK_KEY = "/var/lib/dkms/mok.key"
-MOK_DER = "/var/lib/dkms/mok.der"
+MOK_PUB = "/var/lib/dkms/mok.pub"   # PEM (for reference)
+MOK_KEY = "/var/lib/dkms/mok.key"   # PEM key
+MOK_DER = "/var/lib/dkms/mok.der"   # DER (for mokutil)
 
 HAS_DISPLAY = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 # ------------------------------
-# Password Dialog for MOK enrollment
-# ------------------------------
-class PasswordDialog(tk.Toplevel):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.title("Set MOK Password")
-        self.geometry("400x200")
-        self.resizable(False, False)
-        self.result = None
-        self.transient(parent)
-        self.grab_set()
-        self._create_widgets()
-        self.wait_visibility()
-        self.focus_force()
-
-    def _create_widgets(self):
-        ttk.Label(self, text="Enter a one-time password for MOK enrollment.\n"
-                             "You will need this at the blue MokManager screen after reboot.").pack(pady=10)
-        
-        ttk.Label(self, text="Password:").pack(anchor="w", padx=20)
-        self.pw_entry = ttk.Entry(self, show="*")
-        self.pw_entry.pack(fill="x", padx=20, pady=(0,10))
-        self.pw_entry.focus()
-        
-        ttk.Label(self, text="Repeat Password:").pack(anchor="w", padx=20)
-        self.pw_repeat = ttk.Entry(self, show="*")
-        self.pw_repeat.pack(fill="x", padx=20, pady=(0,20))
-        
-        btn_frame = ttk.Frame(self)
-        btn_frame.pack(fill="x", padx=20, pady=(0,10))
-        ttk.Button(btn_frame, text="OK", command=self._on_ok).pack(side="right", padx=(10,0))
-        ttk.Button(btn_frame, text="Cancel", command=self._on_cancel).pack(side="right")
-
-    def _on_ok(self):
-        pw = self.pw_entry.get()
-        pw2 = self.pw_repeat.get()
-        if not pw:
-            messagebox.showerror("Error", "Password cannot be empty.")
-            return
-        if pw != pw2:
-            messagebox.showerror("Error", "Passwords do not match.")
-            return
-        if len(pw) < 4:
-            messagebox.showerror("Error", "Password must be at least 4 characters.")
-            return
-        self.result = pw
-        self.destroy()
-
-    def _on_cancel(self):
-        self.result = None
-        self.destroy()
-
-# ------------------------------
 # Simple UI helpers
 # ------------------------------
+
 def show_info(t, m):
     if HAS_DISPLAY: messagebox.showinfo(t, m)
     else: print(f"[INFO] {t}: {m}")
@@ -101,6 +48,7 @@ def show_err(t, m):
 # ------------------------------
 # Core helpers
 # ------------------------------
+
 def is_root() -> bool:
     try: return os.geteuid() == 0
     except AttributeError: return False
@@ -110,9 +58,9 @@ def run_stream(cmd, log, env=None) -> int:
     proc = subprocess.Popen(["bash","-lc",cmd],
                             stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
-                            bufsize=1, env=env)
-    for line in iter(proc.stdout.readline, b''):
-        try: log(line.decode(errors="replace"))
+                            bufsize=1, env=env, text=True)
+    for line in proc.stdout:
+        try: log(line)
         except Exception: pass
     proc.stdout.close()
     rc = proc.wait()
@@ -174,7 +122,7 @@ def sb_enabled(log) -> bool:
         return False
 
 def ensure_mok_files(log):
-    """Ensure we have a DKMS MOK (PEM + KEY) and a DER copy for 'mokutil --test-key'."""
+    """Ensure we have a DKMS MOK (PEM + KEY) and a DER copy for mokutil."""
     os.makedirs("/var/lib/dkms", exist_ok=True)
     if not os.path.exists(MOK_PUB) or not os.path.exists(MOK_KEY):
         log("No DKMS MOK found. Generating a new MOK (self-signed)…\n")
@@ -184,17 +132,16 @@ def ensure_mok_files(log):
             f"-nodes -days 1825 -subj \"/CN=DKMS module signing key\"",
             log
         )
-    # Always maintain a DER copy for testing enrollment
+    # Always maintain a DER copy for mokutil
     run_checked(f"openssl x509 -in {MOK_PUB} -inform PEM -out {MOK_DER} -outform DER", log)
 
 def mok_enrolled(log) -> bool:
     """Return True if our DKMS MOK is enrolled (trusted by shim/kernel)."""
-    # mokutil --test-key returns 0 if enrolled, non-zero otherwise
     rc = run_stream(f"mokutil --test-key {MOK_DER}", log)
     return rc == 0
 
 def force_mok_first_if_needed(log) -> bool:
-    """If Secure Boot enabled and MOK not enrolled → import interactively and stop."""
+    """If Secure Boot enabled and MOK not enrolled → import DER interactively and stop."""
     if not sb_enabled(log):
         log("[SB] Secure Boot is disabled. Skipping MOK enforcement.\n")
         return True
@@ -206,11 +153,10 @@ def force_mok_first_if_needed(log) -> bool:
 
     log(
         "[ACTION REQUIRED] Your DKMS MOK is NOT enrolled.\n"
-        "We will now start interactive enrollment. You will choose a one-time password.\n"
+        "We will now start interactive enrollment (DER). You will choose a one-time password.\n"
         "At next reboot, a BLUE MokManager screen will appear → Enroll MOK → Continue → Yes → enter that password → Reboot.\n\n"
     )
-    # Interactive import (mokutil will prompt for password)
-    rc = run_stream(f"mokutil --import {MOK_PUB}", log)
+    rc = run_stream(f"mokutil --import {MOK_DER}", log)
     if rc != 0:
         show_err("MOK import failed", "Could not start MOK import. Check mokutil output in the log.")
         return False
@@ -227,16 +173,15 @@ def force_mok_first_if_needed(log) -> bool:
 # ------------------------------
 # Install/switch/verify steps
 # ------------------------------
+
 def step_detect(log):
     log("=== Detecting GPU & current state ===\n")
     run_stream("lspci -nnk | grep -A3 -E 'VGA|3D|Display|NVIDIA' || true", log)
     run_stream("rpm -qa | egrep -i 'nvidia-open|cuda-drivers|nvidia-driver|akmod-nvidia|kmod-nvidia' || true", log)
     run_stream("mokutil --sb-state || true", log)
-    # Newer GPUs require open modules (kernel log message check)
     out = subprocess.getoutput("journalctl -k -b | grep -F 'requires use of the NVIDIA open kernel modules' || true")
     if out.strip():
         log("[RECOMMEND] Kernel reports this GPU REQUIRES the NVIDIA OPEN kernel modules.\n")
-    # Quick check
     if subprocess.call(["bash","-lc","nvidia-smi >/dev/null 2>&1"]) == 0:
         log("[OK] nvidia-smi works; driver is bound and responding.\n")
     else:
@@ -245,8 +190,7 @@ def step_detect(log):
 def step_preinstall(log):
     require_rocky10_or_die(log)
     log("=== Preinstall (repos, headers, blacklist nouveau, dracut) ===\n")
-    
-    # SAFER UPDATE: Exclude critical libraries from removal
+
     log("[SAFE] Running system update with critical library protection...\n")
     run_checked(
         "dnf -y update "
@@ -254,23 +198,19 @@ def step_preinstall(log):
         "|| dnf -y upgrade --best --allowerasing --skip-broken",
         log
     )
-    
-    # Install dependencies with protected mode
+
     run_checked(
         "dnf -y install epel-release dnf-plugins-core kernel-devel-matched "
-        "kernel-headers gcc dkms openssl --nobest --skip-broken",
+        "kernel-headers gcc dkms openssl grubby dracut mokutil --nobest --skip-broken",
         log
     )
 
-    # Correct NVIDIA repo arch mapping
     archdir = arch_dir_for_nvidia(log)
-    # If an incorrect repo from a previous run exists, remove it first
     run_stream("rm -f /etc/yum.repos.d/cuda-rhel10.repo", log)
     run_checked(f"dnf -y config-manager --add-repo '{REPO_URL_FMT.format(arch=archdir)}'", log)
     run_checked("dnf clean all", log)
     run_checked("dnf makecache", log)
 
-    # Blacklist nouveau + set kernel args for modeset handoff
     content = "blacklist nouveau\noptions nouveau modeset=0\n"
     log(f"Writing {BLACKLIST_FILE}\n")
     try:
@@ -285,7 +225,6 @@ def step_preinstall(log):
 def step_install_open(log):
     require_rocky10_or_die(log)
     log("=== Install NVIDIA Open Kernel Modules ===\n")
-    # Remove any proprietary stack to avoid conflicts
     run_stream(f"dnf -y remove {NVIDIA_PROP_PKGS} || true", log)
     run_checked("dnf -y install nvidia-open", log)
     run_checked(f"grubby --args='{KERNEL_ARGS}' --update-kernel=ALL", log)
@@ -325,8 +264,58 @@ def step_verify(log):
     run_stream("modinfo nvidia | grep -i -E '^version:|signer|sig_key' || true", log)
     log("[DONE] Verification finished.\n")
 
+def step_clean_old(log):
+    """Remove old/conflicting NVIDIA stacks and leftover bits, then rebuild initramfs."""
+    require_rocky10_or_die(log)
+    log("=== Clean old NVIDIA stacks ===\n")
+    run_stream("systemctl stop nvidia-persistenced 2>/dev/null || true", log)
+    # Remove both proprietary and open stacks if present
+    run_stream("dnf -y remove 'cuda-drivers*' 'nvidia-driver*' 'akmod-nvidia*' 'kmod-nvidia*' 'nvidia-open*' || true", log)
+    # Remove stray kernel module dirs
+    run_stream("find /usr/lib/modules -type d -name 'nvidia*' -prune -exec rm -rf {} + 2>/dev/null || true", log)
+    # Optional: drop old repo (will be re-added by Preinstall)
+    run_stream("rm -f /etc/yum.repos.d/cuda-rhel10.repo || true", log)
+    run_stream("dracut --force", log)
+    log("[OK] Cleanup complete. A reboot is recommended before reinstalling.\n")
+
+def step_diag_bundle(log):
+    """Collect GPU/driver/system diagnostics into a tarball in $HOME."""
+    require_rocky10_or_die(log)
+    log("=== Generate diagnostic bundle ===\n")
+    out_dir = os.path.expanduser("~/nvidia_diag")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception:
+        out_dir = "/tmp/nvidia_diag"; os.makedirs(out_dir, exist_ok=True)
+    cmds = [
+        ("os-release", "cat /etc/os-release"),
+        ("uname", "uname -a"),
+        ("sb-state", "mokutil --sb-state || true"),
+        ("mok-test", f"mokutil --test-key {MOK_DER} || true"),
+        ("lspci", "lspci -nnk | grep -A3 -E 'VGA|3D|Display|NVIDIA' || true"),
+        ("lsmod", "lsmod | egrep '^nvidia|^nvidia_drm|^nvidia_modeset' || true"),
+        ("rpm-nvidia", "rpm -qa | egrep -i 'nvidia-open|cuda-drivers|nvidia-driver|akmod-nvidia|kmod-nvidia' || true"),
+        ("repos", "dnf repolist"),
+        ("glxinfo", "glxinfo -B 2>&1 || true"),
+        ("vulkaninfo", "vulkaninfo 2>&1 | head -n 200 || true"),
+        ("nvidia-smi", "nvidia-smi 2>&1 || true"),
+        ("dmesg-nvidia", "dmesg | egrep -i 'nvidia|nouveau' | tail -n 500 || true"),
+        ("journal-nvidia", "journalctl -k -b | egrep -i 'nvidia|nouveau' | tail -n 800 || true"),
+    ]
+    for name, cmd in cmds:
+        run_stream(f"{cmd} > '{out_dir}/{name}.txt'", log)
+    # include config snippets if present
+    run_stream(f"[ -f {BLACKLIST_FILE} ] && cp -a {BLACKLIST_FILE} '{out_dir}/' || true", log)
+    run_stream("cp -a /etc/yum.repos.d/cuda-rhel10.repo '{out_dir}/' 2>/dev/null || true", log)
+    tar_path = os.path.expanduser("~/nvidia_support_$(date +%F_%H%M%S).tar.gz")
+    run_stream(f"tar -C '{out_dir}' -czf {tar_path} .", log)
+    log(f"[OK] Diagnostic archive created: {tar_path}\n")
+
+# ------------------------------
+# Safe flow (SB gate → Detect → Preinstall → Install Open)
+# ------------------------------
+
 def verify_critical_libs(log) -> bool:
-    """Ensure critical libraries exist before proceeding."""
     critical = [
         "/usr/lib64/libcrypto.so.3",
         "/usr/lib64/libssl.so.3",
@@ -340,36 +329,33 @@ def verify_critical_libs(log) -> bool:
     return True
 
 def step_secureboot_gate_then_install(log):
-    """One big, safe path:
-       - Verify system integrity first
-       - If SB ON and MOK not enrolled → force enrollment & stop
-       - Else → Detect → Preinstall → Install Open
-    """
     require_rocky10_or_die(log)
-    
-    # NEW: Pre-flight check
+
     if not verify_critical_libs(log):
         show_err("System Integrity", "Critical libraries missing. Repair system first.")
         return
-    
+
     if not ensure_root_or_pkexec(log):
         return
-    # Gate on Secure Boot + MOK first
+
+    # Gate on Secure Boot + MOK first (using DER)
     if not force_mok_first_if_needed(log):
         log("[STOP] Finish MOK enrollment, then re-run this installer.\n")
         return
+
     # Continue normally
     step_detect(log)
     step_preinstall(log)
     step_install_open(log)
     show_info(
         "Reboot required",
-        "Drivers installed.\n\nReboot now to load the NVIDIA modules, then run 'Verify'."
+        "Drivers installed.\n\nReboot now to load the NVIDIA modules, then click '3) Verify'."
     )
 
 # ------------------------------
 # CLI fallback
 # ------------------------------
+
 def run_cli():
     def clog(s): sys.stdout.write(s); sys.stdout.flush()
 
@@ -384,14 +370,16 @@ def run_cli():
 
     while True:
         clog(
-            "\nChoose an action:\n"
-            " 1) Safe Install (Secure Boot gate → Detect → Preinstall → Install Open)\n"
-            " 2) Detect Only\n"
-            " 3) Preinstall Only\n"
-            " 4) Install Open Only\n"
-            " 5) Verify\n"
-            " 6) Switch → Open\n"
-            " 7) Switch → Proprietary\n"
+            "\nChoose an action (recommended order):\n"
+            " 1) Enroll MOK Now (if Secure Boot is enabled)\n"
+            " 2) Safe Install (SB gate → Detect → Preinstall → Install Open)\n"
+            " 3) Verify\n"
+            " 4) Switch → Open\n"
+            " 5) Switch → Proprietary\n"
+            " 6) Detect Only\n"
+            " 7) Preinstall Only\n"
+            " 8) Clean old NVIDIA stacks\n"
+            " 9) Generate diagnostic bundle\n"
             " r) Reboot Now\n"
             " q) Quit\n"
         )
@@ -400,13 +388,32 @@ def run_cli():
             if c in ("q","quit","exit"): break
             if c == "r":
                 run_stream("systemctl reboot", clog); continue
-            if c == "1": step_secureboot_gate_then_install(clog)
-            elif c == "2": step_detect(clog)
-            elif c == "3": step_preinstall(clog)
-            elif c == "4": step_install_open(clog)
-            elif c == "5": step_verify(clog)
-            elif c == "6": step_switch_open(clog)
-            elif c == "7": step_switch_proprietary(clog)
+            if c == "1":
+                def _enroll(log):
+                    if not sb_enabled(log):
+                        show_info("Secure Boot", "Secure Boot is disabled; MOK is not required.")
+                        return
+                    ensure_mok_files(log)
+                    if mok_enrolled(log):
+                        show_info("MOK", "Your DKMS MOK is already enrolled. You can continue.")
+                        return
+                    log("Starting interactive MOK import (DER)… You will be asked to create a one-time password.\n")
+                    run_stream(f"mokutil --import {MOK_DER}", log)
+                    show_info(
+                        "Reboot to enroll",
+                        "MOK import request created.\n\n"
+                        "→ Reboot now\n"
+                        "→ At the blue MokManager screen: Enroll MOK → Continue → Yes → type the password → Reboot\n"
+                    )
+                _enroll(clog)
+            elif c == "2": step_secureboot_gate_then_install(clog)
+            elif c == "3": step_verify(clog)
+            elif c == "4": step_switch_open(clog)
+            elif c == "5": step_switch_proprietary(clog)
+            elif c == "6": step_detect(clog)
+            elif c == "7": step_preinstall(clog)
+            elif c == "8": step_clean_old(clog)
+            elif c == "9": step_diag_bundle(clog)
             else: clog("Invalid selection.\n")
         except SystemExit:
             pass
@@ -416,11 +423,12 @@ def run_cli():
 # ------------------------------
 # GUI (KDE/Wayland friendly)
 # ------------------------------
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1100x700")
+        self.geometry("1100x720")
         self.worker = None
         self.log_q = queue.Queue()
         self._make_widgets()
@@ -445,44 +453,49 @@ class App(tk.Tk):
                 show_warn(
                     "MOK enrollment required",
                     "Secure Boot is enabled and the DKMS MOK is not enrolled.\n\n"
-                    "Click the BIG GREEN button below to start enrollment.\n"
+                    "Click \"1) Enroll MOK Now\" below to start enrollment.\n"
                     "You will set a one-time password, reboot, complete the blue screen, and reboot again.\n"
                 )
 
     def _make_widgets(self):
-        # Row 0 — Big “Safe Install” and “Enroll MOK Now”
-        r0 = ttk.Frame(self); r0.pack(fill="x", padx=10, pady=8)
-        ttk.Button(r0, text="Safe Install (SB gate → Detect → Preinstall → Install Open)",
-                   command=lambda: self._run(step_secureboot_gate_then_install)).pack(side="left", padx=5)
-        ttk.Button(r0, text="Enroll MOK Now (if SB enabled)",
-                   command=lambda: self._run(self._enroll_mok_now)).pack(side="left", padx=5)
+        # Top instructional label
+        hdr = ttk.Label(self, text="Recommended order: 1) Enroll MOK (if SB) → reboot → 2) Safe Install → reboot → 3) Verify", anchor="w")
+        hdr.pack(fill="x", padx=10, pady=(10,4))
 
-        # Row 1 — granular actions
-        r1 = ttk.Frame(self); r1.pack(fill="x", padx=10, pady=(0,8))
+        # Row 0 — Numbered primary flow buttons
+        r0 = ttk.Frame(self); r0.pack(fill="x", padx=10, pady=6)
+        ttk.Button(r0, text="1) Enroll MOK Now (if SB enabled)",
+                   command=lambda: self._run(self._enroll_mok_now)).pack(side="left", padx=5)
+        ttk.Button(r0, text="2) Safe Install (SB gate → Detect → Preinstall → Install Open)",
+                   command=lambda: self._run(step_secureboot_gate_then_install)).pack(side="left", padx=5)
+        ttk.Button(r0, text="3) Verify", command=lambda: self._run(step_verify)).pack(side="left", padx=5)
+
+        # Row 1 — secondary actions in sensible order
+        r1 = ttk.Frame(self); r1.pack(fill="x", padx=10, pady=(0,6))
         btns = [
-            ("Detect", step_detect),
-            ("Preinstall", step_preinstall),
-            ("Install (Open Modules)", step_install_open),
-            ("Verify", step_verify),
             ("Switch → Open", step_switch_open),
             ("Switch → Proprietary", step_switch_proprietary),
+            ("Detect", step_detect),
+            ("Preinstall", step_preinstall),
+            ("Clean old NVIDIA stacks", step_clean_old),
+            ("Generate diagnostic bundle", step_diag_bundle),
         ]
         for label, fn in btns:
             ttk.Button(r1, text=label, command=lambda f=fn: self._run(f)).pack(side="left", padx=5)
 
         # Status/progress
-        status = ttk.Frame(self); status.pack(fill="x", padx=10, pady=(0,8))
+        status = ttk.Frame(self); status.pack(fill="x", padx=10, pady=(0,6))
         self.pb = ttk.Progressbar(status, mode="indeterminate"); self.pb.pack(side="left", fill="x", expand=True)
         self.status = ttk.Label(status, text="Idle"); self.status.pack(side="left", padx=8)
 
-        # Log
-        lf = ttk.Frame(self); lf.pack(fill="both", expand=True, padx=10, pady=8)
+        # Log area
+        lf = ttk.Frame(self); lf.pack(fill="both", expand=True, padx=10, pady=6)
         self.text = tk.Text(lf, wrap="word"); self.text.configure(font=("Courier New",10))
         ys = ttk.Scrollbar(lf, orient="vertical", command=self.text.yview)
         self.text.configure(yscrollcommand=ys.set)
         self.text.pack(side="left", fill="both", expand=True); ys.pack(side="left", fill="y")
 
-        # Bottom
+        # Bottom controls
         btm = ttk.Frame(self); btm.pack(fill="x", padx=10, pady=(0,10))
         ttk.Button(btm, text="Save Log…", command=self._save_log).pack(side="left")
         ttk.Button(btm, text="Clear Log", command=lambda: self.text.delete("1.0","end")).pack(side="left", padx=6)
@@ -532,33 +545,17 @@ class App(tk.Tk):
         if mok_enrolled(log):
             show_info("MOK", "Your DKMS MOK is already enrolled. You can continue.")
             return
-        
-        # Show password dialog
-        pwd_dialog = PasswordDialog(self)
-        self.wait_window(pwd_dialog)
-        password = pwd_dialog.result
-        if password is None:
-            log("[CANCELLED] MOK enrollment cancelled.\n")
-            return
-        
-        log("Starting MOK import with provided password…\n")
-        # Write password to temp file
-        with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
-            f.write(password + '\n')
-            pw_file = f.name
-        try:
-            rc = run_stream(f"mokutil --import {MOK_PUB} --password-file {pw_file}", log)
-            if rc == 0:
-                show_info(
-                    "Reboot to enroll",
-                    "MOK import request created.\n\n"
-                    "→ Reboot now\n"
-                    "→ At the blue MokManager screen: Enroll MOK → Continue → Yes → type the password → Reboot\n"
-                )
-            else:
-                show_err("MOK import failed", "Check the log for errors. Ensure mokutil is present and Secure Boot is ON.")
-        finally:
-            os.unlink(pw_file)
+        log("Starting interactive MOK import (DER)… You will be asked to create a one-time password.\n")
+        rc = run_stream(f"mokutil --import {MOK_DER}", log)
+        if rc == 0:
+            show_info(
+                "Reboot to enroll",
+                "MOK import request created.\n\n"
+                "→ Reboot now\n"
+                "→ At the blue MokManager screen: Enroll MOK → Continue → Yes → type the password → Reboot\n"
+            )
+        else:
+            show_err("MOK import failed", "Check the log for errors. Ensure mokutil is present and Secure Boot is ON.")
 
     def _save_log(self):
         p = filedialog.asksaveasfilename(
@@ -576,6 +573,7 @@ class App(tk.Tk):
 # ------------------------------
 # Main
 # ------------------------------
+
 def main():
     global HAS_DISPLAY
     if HAS_DISPLAY:
