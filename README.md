@@ -18,7 +18,8 @@ sudo dnf install python3 python3-pip python3-tkinter
 ## Run from source
 
 ```bash
-sudo -E python3 nvidia_installer.py
+chmod +x /home/xaia/Downloads/rocky_10_nvidia_installer.py
+sudo -E python3  /home/xaia/Downloads/rocky_10_nvidia_installer.py
 ```
 
 The script will auto-launch the Tk GUI when a display is available and gracefully fall back to an interactive CLI otherwise.
