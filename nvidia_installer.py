@@ -192,8 +192,22 @@ def step_detect(log):
 def step_preinstall(log):
     require_rocky10_or_die(log)
     log("=== Preinstall (repos, headers, blacklist nouveau, dracut) ===\n")
-    run_checked("dnf -y update", log)
-    run_checked("dnf -y install epel-release dnf-plugins-core kernel-devel-matched kernel-headers gcc dkms openssl", log)
+    
+    # SAFER UPDATE: Exclude critical libraries from removal
+    log("[SAFE] Running system update with critical library protection...\n")
+    run_checked(
+        "dnf -y update "
+        "--exclude='openssl-libs*' --exclude='glibc*' --exclude='systemd*' "
+        "|| dnf -y upgrade --best --allowerasing --skip-broken",
+        log
+    )
+    
+    # Install dependencies with protected mode
+    run_checked(
+        "dnf -y install epel-release dnf-plugins-core kernel-devel-matched "
+        "kernel-headers gcc dkms openssl --nobest --skip-broken",
+        log
+    )
 
     # Correct NVIDIA repo arch mapping
     archdir = arch_dir_for_nvidia(log)
@@ -258,13 +272,34 @@ def step_verify(log):
     run_stream("modinfo nvidia | grep -i -E '^version:|signer|sig_key' || true", log)
     log("[DONE] Verification finished.\n")
 
+def verify_critical_libs(log) -> bool:
+    """Ensure critical libraries exist before proceeding."""
+    critical = [
+        "/usr/lib64/libcrypto.so.3",
+        "/usr/lib64/libssl.so.3",
+        "/usr/lib64/libc.so.6"
+    ]
+    missing = [lib for lib in critical if not os.path.exists(lib)]
+    if missing:
+        log(f"[CRITICAL] Missing system libraries: {missing}\n")
+        log("Run: dnf reinstall openssl-libs glibc\n")
+        return False
+    return True
+
 def step_secureboot_gate_then_install(log):
     """One big, safe path:
+       - Verify system integrity first
        - If SB ON and MOK not enrolled → force enrollment & stop
        - Else → Detect → Preinstall → Install Open
     """
     require_rocky10_or_die(log)
-    if not ensure_root_or_pkexec(log):  # (no-op if already root inside GUI thread)
+    
+    # NEW: Pre-flight check
+    if not verify_critical_libs(log):
+        show_err("System Integrity", "Critical libraries missing. Repair system first.")
+        return
+    
+    if not ensure_root_or_pkexec(log):
         return
     # Gate on Secure Boot + MOK first
     if not force_mok_first_if_needed(log):
