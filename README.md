@@ -47,3 +47,6 @@ Launch from the application menu (desktop entry installed) or run `sudo rocky10-
 The resulting package is written to `rpmbuild/RPMS/x86_64/rocky10-nvidia-installer-<version>-1.el10.x86_64.rpm`. Install it with `sudo dnf install ./rpmbuild/RPMS/x86_64/rocky10-nvidia-installer-<version>-1.el10.x86_64.rpm`.
 
 The RPM drops a launcher binary in `/usr/bin/rocky10-nvidia-installer` and a desktop entry in `/usr/share/applications/` so that the tool appears in graphical menus.
+
+sudo mkdir -p /root/mok
+sudo openssl req -new -x509 -newkey rsa:2048 -keyout /root/mok/MOK.priv -outform DER -out /root/mok/MOK.der -nodes -days 36500 -subj "/CN=Rocky NVIDIA MOK/"
